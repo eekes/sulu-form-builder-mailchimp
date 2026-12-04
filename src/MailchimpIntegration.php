@@ -12,10 +12,12 @@ use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationRequest;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationRequirement;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationResult;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationStatus;
+use Eekes\Sulu\FormBuilderBundle\Application\Integration\MappingMode;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\Setting;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\StatusAwareIntegrationInterface;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\TargetField;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\TestableIntegrationInterface;
+use Eekes\Sulu\FormBuilderBundle\Application\Notification\PlaceholderRenderer;
 
 /**
  * Subscribes the visitor to a Mailchimp audience.
@@ -28,13 +30,38 @@ use Eekes\Sulu\FormBuilderBundle\Application\Integration\TestableIntegrationInte
  * The merge fields of the chosen audience are offered in the flow modal, so editors map MMERGE7
  * or COMPANY without typing the tag. Fields of the editor's own are sent as merge fields too, by
  * their name in upper case: a field "company" fills the merge tag COMPANY.
+ *
+ * An empty answer is never sent, so it can never wipe what Mailchimp already has. Per mapping the
+ * editor picks how a value is written: overwrite (the default), only when the member has none
+ * yet, or added to a comma separated list - the latter two read the member first. Tags may hold
+ * placeholders, and the member's language can follow the language of the submission.
  */
 #[AsFormIntegration(key: 'mailchimp', title: 'eekes_form_builder_mailchimp.title', icon: 'su-envelope')]
 final readonly class MailchimpIntegration implements StatusAwareIntegrationInterface, TestableIntegrationInterface, DynamicFieldsIntegrationInterface
 {
     public const string ACTION_SUBSCRIBE = 'subscribe';
 
+    public const string MODE_OVERWRITE = 'overwrite';
+    public const string MODE_IF_EMPTY = 'if_empty';
+    public const string MODE_APPEND = 'append';
+
     private const array MERGE_FIELDS = ['first_name' => 'FNAME', 'last_name' => 'LNAME', 'phone' => 'PHONE'];
+
+    /**
+     * Mailchimp's limits: a text merge field holds 255 characters, a tag 100.
+     */
+    private const int MERGE_FIELD_LENGTH = 255;
+    private const int TAG_LENGTH = 100;
+
+    /**
+     * The languages Mailchimp knows with a region; every other one is the language alone.
+     */
+    private const array REGIONAL_LANGUAGES = ['fr_CA', 'pt_PT', 'es_ES'];
+
+    /**
+     * Languages Mailchimp names differently.
+     */
+    private const array LANGUAGE_ALIASES = ['nb' => 'no', 'nn' => 'no'];
 
     /**
      * Merge field types that take more than one answer: an address is an object of street, city,
@@ -48,6 +75,7 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
     public function __construct(
         private MailchimpClient $client,
         private ?string $apiKeyEnv = null,
+        private PlaceholderRenderer $placeholderRenderer = new PlaceholderRenderer(),
     ) {
     }
 
@@ -58,7 +86,7 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
                 key: self::ACTION_SUBSCRIBE,
                 title: 'eekes_form_builder_mailchimp.subscribe',
                 fields: [
-                    new TargetField('email', 'eekes_form_builder_mailchimp.email', required: true, type: TargetField::TYPE_EMAIL),
+                    new TargetField('email', 'eekes_form_builder_mailchimp.email', required: true, type: TargetField::TYPE_EMAIL, hasMode: false),
                     new TargetField('first_name', 'eekes_form_builder_mailchimp.first_name'),
                     new TargetField('last_name', 'eekes_form_builder_mailchimp.last_name'),
                     new TargetField('phone', 'eekes_form_builder_mailchimp.phone', type: TargetField::TYPE_PHONE),
@@ -67,9 +95,15 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
                     new Setting('audience', 'eekes_form_builder_mailchimp.audience', Setting::TYPE_SELECT, required: true, dynamicOptions: true),
                     new Setting('double_opt_in', 'eekes_form_builder_mailchimp.double_opt_in', Setting::TYPE_CHECKBOX, help: 'eekes_form_builder_mailchimp.double_opt_in_help', default: true),
                     new Setting('tags', 'eekes_form_builder_mailchimp.tags', help: 'eekes_form_builder_mailchimp.tags_help'),
+                    new Setting('set_language', 'eekes_form_builder_mailchimp.set_language', Setting::TYPE_CHECKBOX, help: 'eekes_form_builder_mailchimp.set_language_help', default: false),
                 ],
                 allowCustomFields: true,
                 description: 'eekes_form_builder_mailchimp.subscribe_description',
+                mappingModes: [
+                    new MappingMode(self::MODE_OVERWRITE, 'eekes_form_builder_mailchimp.mode.overwrite'),
+                    new MappingMode(self::MODE_IF_EMPTY, 'eekes_form_builder_mailchimp.mode.if_empty', 'eekes_form_builder_mailchimp.mode.if_empty_help'),
+                    new MappingMode(self::MODE_APPEND, 'eekes_form_builder_mailchimp.mode.append', 'eekes_form_builder_mailchimp.mode.append_help'),
+                ],
             ),
         ];
     }
@@ -174,7 +208,11 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
             'status_if_new' => $request->boolSetting('double_opt_in', true) ? 'pending' : 'subscribed',
         ];
 
-        $mergeFields = $this->mergeFields($request);
+        if ($request->boolSetting('set_language')) {
+            $member['language'] = self::language($request->submission->locale);
+        }
+
+        $mergeFields = $this->mergeFields($request, $memberPath);
 
         if ($mergeFields !== []) {
             $member['merge_fields'] = $mergeFields;
@@ -199,13 +237,18 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
     }
 
     /**
+     * The merge fields to send. An empty answer is left out, never sent as "": it would wipe
+     * what the member already has. "Only when empty" and "add to the list" need what the member
+     * has now, so the member is read first - only then, and once.
+     *
      * @return array<string, string>
      */
-    private function mergeFields(IntegrationRequest $request): array
+    private function mergeFields(IntegrationRequest $request, string $memberPath): array
     {
         $fields = [];
+        $modes = [];
 
-        foreach ($request->values as $key => $value) {
+        foreach (array_keys($request->values) as $key) {
             if ($key === 'email') {
                 continue;
             }
@@ -213,7 +256,26 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
             $text = $request->string($key);
 
             if ($text !== null) {
-                $fields[self::MERGE_FIELDS[$key] ?? mb_strtoupper($key)] = $text;
+                $tag = self::MERGE_FIELDS[$key] ?? mb_strtoupper($key);
+                $fields[$tag] = $text;
+                $modes[$tag] = $request->mode($key, self::MODE_OVERWRITE);
+            }
+        }
+
+        if (array_diff($modes, [self::MODE_OVERWRITE]) === []) {
+            return $fields;
+        }
+
+        $current = $this->client->find($memberPath.'?fields=merge_fields');
+        $existing = \is_array($current['merge_fields'] ?? null) ? $current['merge_fields'] : [];
+
+        foreach ($fields as $tag => $text) {
+            $now = \is_scalar($existing[$tag] ?? null) ? trim((string) $existing[$tag]) : '';
+
+            if ($modes[$tag] === self::MODE_IF_EMPTY && $now !== '') {
+                unset($fields[$tag]);
+            } elseif ($modes[$tag] === self::MODE_APPEND) {
+                $fields[$tag] = self::append($now, $text);
             }
         }
 
@@ -221,13 +283,74 @@ final readonly class MailchimpIntegration implements StatusAwareIntegrationInter
     }
 
     /**
+     * Adds values to a comma separated list: a value that is there already (in any case) moves
+     * to the end instead of appearing twice, so running a flow again changes nothing. The oldest
+     * values go when the list outgrows a text merge field.
+     */
+    private static function append(string $list, string $values): string
+    {
+        $items = self::splitList($list);
+
+        foreach (self::splitList($values) as $value) {
+            $items = array_values(array_filter($items, static fn (string $item): bool => mb_strtolower($item) !== mb_strtolower($value)));
+            $items[] = $value;
+        }
+
+        while (\count($items) > 1 && mb_strlen(implode(', ', $items)) > self::MERGE_FIELD_LENGTH) {
+            array_shift($items);
+        }
+
+        return mb_substr(implode(', ', $items), 0, self::MERGE_FIELD_LENGTH);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function splitList(string $list): array
+    {
+        return array_values(array_filter(array_map('trim', explode(',', $list)), static fn (string $item): bool => $item !== ''));
+    }
+
+    /**
+     * The tags as the editor wrote them, split on commas before the placeholders are replaced:
+     * an answer with a comma in it stays one tag. A placeholder of a field with several answers
+     * gives a tag per answer, a tag that comes out empty is left out, one that comes out partly
+     * empty ("course_") is sent as it is, and a tag is cut to Mailchimp's 100 characters.
+     *
      * @return list<string>
      */
     private function tags(IntegrationRequest $request): array
     {
-        $tags = array_map('trim', explode(',', $request->stringSetting('tags') ?? ''));
+        $tags = [];
 
-        return array_values(array_filter($tags, static fn (string $tag): bool => $tag !== ''));
+        foreach (explode(',', $request->stringSetting('tags') ?? '') as $template) {
+            foreach ($this->placeholderRenderer->renderEach(trim($template), $request->submission) as $tag) {
+                $tag = trim(mb_substr(trim((string) preg_replace('/\s+/', ' ', $tag)), 0, self::TAG_LENGTH));
+
+                if ($tag !== '' && !\in_array(mb_strtolower($tag), array_map('mb_strtolower', $tags), true)) {
+                    $tags[] = $tag;
+                }
+            }
+        }
+
+        return $tags;
+    }
+
+    /**
+     * The language code Mailchimp expects for a locale: "nl" for nl_BE, "fr_CA" for fr-CA.
+     */
+    private static function language(string $locale): string
+    {
+        $locale = str_replace('-', '_', $locale);
+        $parts = explode('_', $locale);
+        $language = mb_strtolower($parts[0]);
+        $regional = $language.'_'.mb_strtoupper($parts[1] ?? '');
+
+        if (\in_array($regional, self::REGIONAL_LANGUAGES, true)) {
+            return $regional;
+        }
+
+        return self::LANGUAGE_ALIASES[$language] ?? $language;
     }
 
     /**

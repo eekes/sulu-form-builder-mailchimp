@@ -47,6 +47,27 @@ final readonly class MailchimpClient
      */
     public function request(string $method, string $path, ?array $body = null): array
     {
+        return $this->send($method, $path, $body, false) ?? [];
+    }
+
+    /**
+     * A GET that answers null for something that does not exist (404), e.g. a member who is not
+     * in the audience yet.
+     *
+     * @return null|array<mixed>
+     */
+    public function find(string $path): ?array
+    {
+        return $this->send('GET', $path, null, true);
+    }
+
+    /**
+     * @param null|array<string, mixed> $body
+     *
+     * @return null|array<mixed>
+     */
+    private function send(string $method, string $path, ?array $body, bool $nullWhenMissing): ?array
+    {
         $apiKey = $this->apiKey ?? '';
 
         if (preg_match('/-([a-z]+\d+)$/', $apiKey, $match) !== 1) {
@@ -69,6 +90,10 @@ final readonly class MailchimpClient
 
         $data = $content === '' ? [] : json_decode($content, true);
         $data = \is_array($data) ? $data : ['body' => mb_substr($content, 0, 2000)];
+
+        if ($status === 404 && $nullWhenMissing) {
+            return null;
+        }
 
         if ($status >= 300) {
             $detail = \is_string($data['detail'] ?? null) ? $data['detail'] : (\is_string($data['title'] ?? null) ? $data['title'] : 'HTTP '.$status);

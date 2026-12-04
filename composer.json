@@ -12,17 +12,17 @@
     ],
     "require": {
         "php": "^8.3",
-        "eekes/sulu-form-builder-bundle": "^0.1@dev",
-        "symfony/config": "^7.4",
-        "symfony/dependency-injection": "^7.4",
-        "symfony/http-client": "^7.4",
-        "symfony/http-kernel": "^7.4"
+        "eekes/sulu-form-builder-bundle": "^1.0",
+        "symfony/config": "^7.4 || ^8.0",
+        "symfony/dependency-injection": "^7.4 || ^8.0",
+        "symfony/http-client": "^7.4 || ^8.0",
+        "symfony/http-kernel": "^7.4 || ^8.0"
     },
     "require-dev": {
         "php-cs-fixer/shim": "^3.58",
         "phpstan/extension-installer": "^1.4",
-        "phpstan/phpstan": "^2.1",
-        "phpstan/phpstan-phpunit": "^2.0",
+        "phpstan/phpstan": "^2.3",
+        "phpstan/phpstan-phpunit": "^2.1",
         "phpunit/phpunit": "^11.5"
     },
     "autoload": {

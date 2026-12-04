@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Eekes\Sulu\FormBuilderMailchimpBundle;
 
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationConfig;
+use Eekes\Sulu\FormBuilderBundle\Application\Notification\PlaceholderRenderer;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
@@ -60,7 +61,7 @@ final class EekesSuluFormBuilderMailchimpBundle extends AbstractBundle
         // Autoconfigured, so the AsFormIntegration attribute registers it with the form builder.
         $services->set(MailchimpIntegration::class)
             // Which environment variable the key comes from, so the admin can name it.
-            ->args([service(MailchimpClient::class), IntegrationConfig::envName($builder, $config['api_key'])])
+            ->args([service(MailchimpClient::class), IntegrationConfig::envName($builder, $config['api_key']), service(PlaceholderRenderer::class)])
             ->autoconfigure();
     }
 }

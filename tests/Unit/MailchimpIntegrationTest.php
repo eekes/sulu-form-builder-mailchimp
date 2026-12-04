@@ -8,6 +8,7 @@ use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationException;
 use Eekes\Sulu\FormBuilderBundle\Application\Integration\IntegrationRequest;
 use Eekes\Sulu\FormBuilderBundle\Domain\Entity\Form;
 use Eekes\Sulu\FormBuilderBundle\Domain\Entity\Submission;
+use Eekes\Sulu\FormBuilderBundle\Domain\Model\SubmittedValue;
 use Eekes\Sulu\FormBuilderMailchimpBundle\MailchimpClient;
 use Eekes\Sulu\FormBuilderMailchimpBundle\MailchimpIntegration;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -60,6 +61,116 @@ final class MailchimpIntegrationTest extends TestCase
         self::assertSame('POST', $this->calls[1]['method']);
         self::assertStringEndsWith('/tags', $this->calls[1]['url']);
         self::assertSame(['tags' => [['name' => 'website', 'status' => 'active'], ['name' => 'contact', 'status' => 'active']]], $this->calls[1]['body']);
+    }
+
+    public function testTagsAreRenderedOneByOneAfterSplittingOnCommas(): void
+    {
+        $submission = new Submission(new Form('download', 'Download'), 'nl_BE', [
+            new SubmittedValue('topics', 'Topics', 'choice', ['sales', 'support'], 'Sales, Support'),
+            new SubmittedValue('company', 'Company', 'text', 'Acme, Inc.', 'Acme, Inc.'),
+            new SubmittedValue('course', 'Course', 'text', '', ''),
+        ]);
+        $submission->setContext(['download_name' => 'PN/TS checklist']);
+
+        $this->integration()->execute($this->request(['email' => 'jane@example.com'], ['audience' => 'list1', 'tags' => 'website, {{ course }}, course_{{ course }}, my_tag_{{ locale }}, download: {{ context.download_name }}, topic: {{ topics }}, {{ company }}, Website, '.str_repeat('x', 120)], $submission));
+
+        self::assertSame([
+            'website',
+            'course_',
+            'my_tag_nl_BE',
+            'download: PN/TS checklist',
+            'topic: sales',
+            'topic: support',
+            'Acme, Inc.',
+            str_repeat('x', 100),
+        ], array_column(\is_array($this->calls[1]['body']) && \is_array($this->calls[1]['body']['tags'] ?? null) ? $this->calls[1]['body']['tags'] : [], 'name'), 'An answer with a comma stays one tag; an empty tag is dropped, a partly empty one kept; no doubles; at most 100 characters.');
+    }
+
+    public function testTheLanguageOfTheSubmissionCanBeSetOnTheMember(): void
+    {
+        foreach (['nl_BE' => 'nl', 'fr-CA' => 'fr_CA', 'pt_PT' => 'pt_PT', 'pt_BR' => 'pt', 'nb' => 'no', 'de' => 'de'] as $locale => $language) {
+            $this->calls = [];
+            $this->integration()->execute($this->request(['email' => 'jane@example.com'], ['audience' => 'list1', 'set_language' => true], new Submission(new Form('newsletter', 'Newsletter'), $locale, [])));
+
+            self::assertSame($language, $this->sentMember()['language'] ?? null, $locale);
+        }
+
+        $this->calls = [];
+        $this->integration()->execute($this->request(['email' => 'jane@example.com'], ['audience' => 'list1']));
+        self::assertArrayNotHasKey('language', $this->sentMember(), 'Off by default.');
+    }
+
+    public function testAnEmptyAnswerNeverWipesAMergeField(): void
+    {
+        $this->integration()->execute($this->request(['email' => 'jane@example.com', 'first_name' => '  ', 'company' => null, 'interests' => [], 'MMERGE9' => ''], ['audience' => 'list1'], modes: ['MMERGE9' => 'append']));
+
+        self::assertArrayNotHasKey('merge_fields', $this->sentMember());
+        self::assertCount(1, $this->calls, 'Nothing to merge: the member is not even read.');
+    }
+
+    public function testOverwriteDoesNotReadTheMember(): void
+    {
+        $this->integration()->execute($this->request(['email' => 'jane@example.com', 'company' => 'Acme'], ['audience' => 'list1'], modes: ['company' => 'overwrite']));
+
+        self::assertCount(1, $this->calls);
+        self::assertSame(['COMPANY' => 'Acme'], $this->sentMember()['merge_fields']);
+    }
+
+    public function testOnlyWhenEmptyKeepsWhatTheMemberHas(): void
+    {
+        $this->integration(respond: self::member(['COMPANY' => 'Old Co', 'CITY' => '']))->execute($this->request(
+            ['email' => 'jane@example.com', 'company' => 'Acme', 'city' => 'Ghent', 'first_name' => 'Jane'],
+            ['audience' => 'list1'],
+            modes: ['company' => 'if_empty', 'city' => 'if_empty'],
+        ));
+
+        self::assertSame('GET', $this->calls[0]['method']);
+        self::assertStringEndsWith('/lists/list1/members/'.md5('jane@example.com').'?fields=merge_fields', $this->calls[0]['url']);
+        self::assertSame(['CITY' => 'Ghent', 'FNAME' => 'Jane'], $this->sentMember()['merge_fields']);
+    }
+
+    public function testANewMemberHasNothingToKeep(): void
+    {
+        $this->integration(respond: self::member(null))->execute($this->request(['email' => 'jane@example.com', 'company' => 'Acme', 'MMERGE9' => 'Checklist'], ['audience' => 'list1'], modes: ['company' => 'if_empty', 'MMERGE9' => 'append']));
+
+        self::assertSame(['COMPANY' => 'Acme', 'MMERGE9' => 'Checklist'], $this->sentMember()['merge_fields']);
+    }
+
+    public function testAppendAddsToTheListOnceAndMovesARepeatToTheEnd(): void
+    {
+        $this->integration(respond: self::member(['MMERGE9' => 'Brochure, checklist, Price list']))->execute($this->request(['email' => 'jane@example.com', 'MMERGE9' => 'Checklist, Webinar'], ['audience' => 'list1'], modes: ['MMERGE9' => 'append']));
+
+        self::assertSame(['MMERGE9' => 'Brochure, Price list, Checklist, Webinar'], $this->sentMember()['merge_fields']);
+    }
+
+    public function testAppendingTheSameValueAgainChangesNothing(): void
+    {
+        $this->integration(respond: self::member(['MMERGE9' => 'Brochure, Checklist']))->execute($this->request(['email' => 'jane@example.com', 'MMERGE9' => 'checklist'], ['audience' => 'list1'], modes: ['MMERGE9' => 'append']));
+
+        self::assertSame(['MMERGE9' => 'Brochure, checklist'], $this->sentMember()['merge_fields'], 'A retry is safe.');
+    }
+
+    public function testAppendDropsTheOldestValuesWhenTheFieldIsFull(): void
+    {
+        $old = implode(', ', array_map(static fn (int $index): string => 'download-'.str_pad((string) $index, 20, '0', \STR_PAD_LEFT), range(1, 10)));
+        $this->integration(respond: self::member(['MMERGE9' => $old]))->execute($this->request(['email' => 'jane@example.com', 'MMERGE9' => 'newest'], ['audience' => 'list1'], modes: ['MMERGE9' => 'append']));
+
+        $sent = $this->sentMember()['merge_fields'];
+        self::assertIsArray($sent);
+        self::assertIsString($sent['MMERGE9']);
+        self::assertLessThanOrEqual(255, mb_strlen($sent['MMERGE9']));
+        self::assertStringEndsWith(', newest', $sent['MMERGE9']);
+        self::assertStringNotContainsString('download-'.str_pad('1', 20, '0', \STR_PAD_LEFT), $sent['MMERGE9'], 'The oldest went first.');
+        self::assertStringContainsString('download-'.str_pad('10', 20, '0', \STR_PAD_LEFT), $sent['MMERGE9']);
+    }
+
+    public function testTheActionOffersTheModesButNotForTheEmailAddress(): void
+    {
+        $action = $this->integration()->getActions()[0];
+
+        self::assertSame(['overwrite', 'if_empty', 'append'], array_map(static fn ($mode): string => $mode->key, $action->mappingModes));
+        self::assertFalse($action->field('email')?->hasMode);
+        self::assertTrue($action->field('first_name')?->hasMode);
     }
 
     public function testTheApiKeyIsSentAsBasicAuthAndChoosesTheDataCenter(): void
@@ -200,9 +311,12 @@ final class MailchimpIntegrationTest extends TestCase
         self::assertTrue($action->allowCustomFields);
     }
 
-    private function integration(?string $apiKey = 'abc123-us21', int $status = 200, string $body = '{"id":"m1","status":"pending"}'): MailchimpIntegration
+    /**
+     * @param null|\Closure(string, string): ?MockResponse $respond answers a call itself, by method and URL
+     */
+    private function integration(?string $apiKey = 'abc123-us21', int $status = 200, string $body = '{"id":"m1","status":"pending"}', ?\Closure $respond = null): MailchimpIntegration
     {
-        $client = new MockHttpClient(function (string $method, string $url, array $options) use ($status, $body): MockResponse {
+        $client = new MockHttpClient(function (string $method, string $url, array $options) use ($status, $body, $respond): MockResponse {
             $headers = \is_array($options['normalized_headers'] ?? null) ? $options['normalized_headers'] : [];
             $authorization = \is_array($headers['authorization'] ?? null) ? $headers['authorization'][0] ?? null : null;
 
@@ -213,7 +327,7 @@ final class MailchimpIntegrationTest extends TestCase
                 'auth' => \is_string($authorization) ? substr($authorization, \strlen('Authorization: ')) : null,
             ];
 
-            return new MockResponse($body, ['http_code' => $status]);
+            return ($respond !== null ? $respond($method, $url) : null) ?? new MockResponse($body, ['http_code' => $status]);
         });
 
         return new MailchimpIntegration(new MailchimpClient($client, $apiKey));
@@ -222,9 +336,46 @@ final class MailchimpIntegrationTest extends TestCase
     /**
      * @param array<string, mixed> $values
      * @param array<string, mixed> $settings
+     * @param array<string, string> $modes
      */
-    private function request(array $values, array $settings): IntegrationRequest
+    private function request(array $values, array $settings, ?Submission $submission = null, array $modes = []): IntegrationRequest
     {
-        return new IntegrationRequest('subscribe', $values, $settings, new Submission(new Form('newsletter', 'Newsletter'), 'en', []), 'Newsletter');
+        return new IntegrationRequest('subscribe', $values, $settings, $submission ?? new Submission(new Form('newsletter', 'Newsletter'), 'en', []), 'Newsletter', $modes);
+    }
+
+    /**
+     * Answers the lookup of the member with these merge fields, or 404 for null.
+     *
+     * @param null|array<string, string> $mergeFields
+     *
+     * @return \Closure(string, string): ?MockResponse
+     */
+    private static function member(?array $mergeFields): \Closure
+    {
+        return static fn (string $method, string $url): ?MockResponse => $method === 'GET' && str_contains($url, '/members/')
+            ? ($mergeFields === null
+                ? new MockResponse('{"status":404,"title":"Resource Not Found"}', ['http_code' => 404])
+                : new MockResponse((string) json_encode(['merge_fields' => $mergeFields])))
+            : null;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function sentMember(): array
+    {
+        foreach ($this->calls as $call) {
+            if ($call['method'] === 'PUT' && \is_array($call['body'])) {
+                $member = [];
+
+                foreach ($call['body'] as $key => $value) {
+                    $member[(string) $key] = $value;
+                }
+
+                return $member;
+            }
+        }
+
+        self::fail('No member was sent.');
     }
 }
